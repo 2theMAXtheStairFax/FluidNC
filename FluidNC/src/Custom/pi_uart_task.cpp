@@ -22,7 +22,8 @@
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
-#include "src/Channel.h"   // FluidNC Channel base class
+#include "../Channel.h"     // FluidNC Channel base class
+#include "../Serial.h"      // allChannels (AllChannels)
 
 // ── Hardware pins ─────────────────────────────────────────────────────────────
 
