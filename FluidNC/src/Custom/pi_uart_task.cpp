@@ -1,5 +1,8 @@
 // pi_uart_task.cpp — Pi UART bridge for EVM control + G-code routing
 //
+// Registered as a FluidNC Module so init() is called automatically from setup().
+// machine_init() is a no-op in FluidNC 4.x and must NOT be used.
+//
 // Runs on Core 0 (FluidNC motion engine uses Core 1).
 //
 // ALL bytes from the Pi arrive on UART2 (GPIO 16 RX / 17 TX).
@@ -16,14 +19,16 @@
 // Pi sees lowercase "ok\n" from FluidNC, uppercase "OK\n" / "HIGH\n" /
 // "LOW\n" from this task — the two namespaces don't collide.
 //
-// Deploy both this file and machine_init.cpp to:
+// Deploy this file to:
 //   FluidNC/FluidNC/src/Custom/
+// machine_init.cpp is no longer needed and should be removed.
 
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include "../Channel.h"     // FluidNC Channel base class
 #include "../Serial.h"      // allChannels (AllChannels)
+#include "../Module.h"      // Module base class + ModuleFactory
 
 // ── Hardware pins ─────────────────────────────────────────────────────────────
 
@@ -35,13 +40,10 @@
 #define PI_UART_BAUD   115200
 
 // ── G-code queue (pi_uart_task → PiChannel) ──────────────────────────────────
-// 512 bytes covers several G-code lines in flight simultaneously.
 
 static QueueHandle_t gcode_queue = nullptr;
 
 // ── PiChannel ─────────────────────────────────────────────────────────────────
-// FluidNC calls channel.read() in its polling loop on Core 1.
-// We return characters from the queue, or -1 when empty.
 
 class PiChannel : public Channel {
 public:
@@ -56,13 +58,10 @@ public:
     }
 
     size_t write(uint8_t c) override {
-        // FluidNC sends responses (ok, error:N) back through the channel.
-        // Forward them to the Pi over Serial2.
         PI_UART.write(c);
         return 1;
     }
 
-    // FluidNC polls this to decide whether to call read().
     int available() override {
         return (int)uxQueueMessagesWaiting(gcode_queue);
     }
@@ -97,7 +96,6 @@ static void pi_uart_task(void* pvParameters) {
                 } else if (cmd == "INIT_DONE?") {
                     PI_UART.println(digitalRead(PIN_INIT_DONE) ? "HIGH" : "LOW");
                 } else if (cmd.length() > 0) {
-                    // G-code line — push to queue for PiChannel + terminator
                     for (int i = 0; i < (int)cmd.length(); i++) {
                         char ch = cmd[i];
                         xQueueSend(gcode_queue, &ch, portMAX_DELAY);
@@ -115,21 +113,31 @@ static void pi_uart_task(void* pvParameters) {
     }
 }
 
-// ── Public init function (called from machine_init.cpp) ───────────────────────
+// ── PiUartModule — self-registers with FluidNC Module system ─────────────────
+// FluidNC calls Module::init() from setup() for every registered module.
+// This replaces the machine_init() pattern which is never called in v4.x.
 
-void register_pi_uart_task() {
-    gcode_queue = xQueueCreate(512, sizeof(char));
-    pi_channel  = new PiChannel();
-    // Register with FluidNC so it polls our channel alongside USB/BT/etc.
-    allChannels.registration(pi_channel);
+class PiUartModule : public Module {
+public:
+    PiUartModule(const char* name) : Module(name) {}
 
-    xTaskCreatePinnedToCore(
-        pi_uart_task,
-        "pi_uart",
-        4096,
-        nullptr,
-        1,
-        nullptr,
-        0   // Core 0
-    );
-}
+    void init() override {
+        gcode_queue = xQueueCreate(512, sizeof(char));
+        pi_channel  = new PiChannel();
+        allChannels.registration(pi_channel);
+
+        xTaskCreatePinnedToCore(
+            pi_uart_task,
+            "pi_uart",
+            4096,
+            nullptr,
+            1,       // priority
+            nullptr,
+            0        // Core 0
+        );
+    }
+};
+
+// autocreate=true: adds an instance to objects_ immediately at static init time
+// so setup() sees it in Modules() and calls init() without needing a config.yaml entry.
+ModuleFactory::InstanceBuilder<PiUartModule> pi_uart_module("pi_uart", true);
